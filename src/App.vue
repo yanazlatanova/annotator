@@ -6,7 +6,7 @@
         <h1>Tick image browser</h1>
         <p class="subtitle">
           Visualize every image from the selected folder with fast lazy loading,
-          search, and a simple full-screen preview.
+          search, CSV-backed selections, and bounding boxes drawn directly on the preview.
         </p>
       </div>
 
@@ -22,6 +22,10 @@
         <div class="stats-row">
           <span class="stat-label">Selected</span>
           <span class="stat-value">{{ selectedCount }}</span>
+        </div>
+        <div class="stats-row">
+          <span class="stat-label">Annotated</span>
+          <span class="stat-value">{{ annotatedImagesCount }}</span>
         </div>
       </div>
     </header>
@@ -115,17 +119,39 @@
         <img :src="image.url" :alt="image.name" loading="lazy" />
         <div class="caption">
           <span class="filename">{{ image.name }}</span>
-          <span class="meta">{{ isImageSelected(image) ? 'SELECTED' : image.extension.toUpperCase() }}</span>
+          <span class="meta">
+            {{ annotationCountForImage(image) ? `${annotationCountForImage(image)} BOX${annotationCountForImage(image) === 1 ? '' : 'ES'}` : image.extension.toUpperCase() }}
+          </span>
         </div>
       </button>
     </section>
 
     <dialog ref="dialogRef" class="preview" @click.self="close">
-      <img v-if="activeImage" :src="activeImage.url" :alt="activeImage.name" />
+      <div v-if="activeImage" class="preview-stage">
+        <img
+          :src="activeImage.url"
+          :alt="activeImage.name"
+          @load="onPreviewImageLoad"
+        />
+        <div v-if="activeAnnotations.length" class="bbox-layer">
+          <div
+            v-for="(annotation, index) in activeAnnotations"
+            :key="annotation.key"
+            class="bbox-box"
+            :style="annotationStyle(annotation, index)"
+          >
+            <span class="bbox-label">
+              {{ annotation.labelName || 'bbox' }}
+            </span>
+          </div>
+        </div>
+      </div>
       <div class="preview-meta" v-if="activeImage">
         <div>
           <strong>{{ activeImage.name }}</strong>
-          <p>{{ activeImage.url }}</p>
+          <p>
+            {{ activeImage.url }} · {{ activeAnnotations.length }} box{{ activeAnnotations.length === 1 ? '' : 'es' }}
+          </p>
         </div>
         <button class="secondary" @click="close">Close</button>
       </div>
@@ -156,8 +182,94 @@ const csvColumnName = ref('');
 const csvError = ref('');
 const csvInfo = ref('');
 const selectedImageNames = ref(new Set());
+const previewImageSize = ref({ width: 0, height: 0 });
 
 const selectedCount = computed(() => selectedImageNames.value.size);
+
+const annotationHeaders = computed(() => ({
+  image: resolveHeaderName(),
+  label: resolveHeaderByCandidates(['label_name', 'label', 'class', 'category']),
+  x: resolveHeaderByCandidates(['bbox_x', 'x', 'xmin', 'left']),
+  y: resolveHeaderByCandidates(['bbox_y', 'y', 'ymin', 'top']),
+  width: resolveHeaderByCandidates(['bbox_width', 'width', 'w']),
+  height: resolveHeaderByCandidates(['bbox_height', 'height', 'h']),
+  imageWidth: resolveHeaderByCandidates(['image_width', 'img_width', 'source_width']),
+  imageHeight: resolveHeaderByCandidates(['image_height', 'img_height', 'source_height']),
+}));
+
+const annotationIndex = computed(() => {
+  const headers = annotationHeaders.value;
+  if (!headers.image || !headers.x || !headers.y || !headers.width || !headers.height) {
+    return new Map();
+  }
+
+  const index = new Map();
+
+  csvRows.value.forEach((row, rowIndex) => {
+    const rawImageValue = row?.[headers.image];
+    const x = Number(row?.[headers.x]);
+    const y = Number(row?.[headers.y]);
+    const width = Number(row?.[headers.width]);
+    const height = Number(row?.[headers.height]);
+    const imageWidth = Number(row?.[headers.imageWidth]) || 0;
+    const imageHeight = Number(row?.[headers.imageHeight]) || 0;
+
+    if ([x, y, width, height].some((value) => !Number.isFinite(value))) {
+      return;
+    }
+
+    const annotation = {
+      key: `${rowIndex}-${normalizeToken(rawImageValue)}-${x}-${y}-${width}-${height}`,
+      labelName: String(row?.[headers.label] ?? '').trim(),
+      x,
+      y,
+      width,
+      height,
+      imageWidth,
+      imageHeight,
+    };
+
+    for (const token of getImageTokensFromValue(rawImageValue)) {
+      if (!index.has(token)) {
+        index.set(token, []);
+      }
+
+      index.get(token).push(annotation);
+    }
+  });
+
+  return index;
+});
+
+const annotationsByImage = computed(() => {
+  const map = new Map();
+
+  for (const image of images.value) {
+    map.set(image.name, resolveAnnotationsForImage(image));
+  }
+
+  return map;
+});
+
+const activeAnnotations = computed(() => {
+  if (!activeImage.value) {
+    return [];
+  }
+
+  return annotationsByImage.value.get(activeImage.value.name) ?? [];
+});
+
+const annotatedImagesCount = computed(() => {
+  let total = 0;
+
+  for (const annotations of annotationsByImage.value.values()) {
+    if (annotations.length) {
+      total += 1;
+    }
+  }
+
+  return total;
+});
 
 const filteredImages = computed(() => {
   const term = query.value.toLowerCase();
@@ -201,6 +313,38 @@ function withoutExtension(value) {
   return lastDot > 0 ? base.slice(0, lastDot) : base;
 }
 
+function resolveHeaderByCandidates(candidates) {
+  const normalizedHeaders = new Map(csvHeaders.value.map((header) => [normalizeToken(header), header]));
+
+  for (const candidate of candidates) {
+    const header = normalizedHeaders.get(normalizeToken(candidate));
+    if (header) {
+      return header;
+    }
+  }
+
+  return '';
+}
+
+function getImageTokensFromValue(value) {
+  const tokens = new Set();
+  const candidates = [
+    value,
+    toBaseName(value),
+    withoutExtension(value),
+    withoutExtension(toBaseName(value)),
+  ];
+
+  for (const candidate of candidates) {
+    const normalized = normalizeToken(candidate);
+    if (normalized) {
+      tokens.add(normalized);
+    }
+  }
+
+  return tokens;
+}
+
 function getImageTokens(image) {
   const tokens = new Set();
   const relative = image.relativePath ?? '';
@@ -232,6 +376,54 @@ function resolveHeaderName() {
   }
 
   return csvHeaders.value.find((header) => normalizeToken(header) === requested) ?? '';
+}
+
+function resolveAnnotationsForImage(image) {
+  const annotations = [];
+  const seen = new Set();
+
+  for (const token of getImageTokens(image)) {
+    const matches = annotationIndex.value.get(token);
+    if (!matches?.length) {
+      continue;
+    }
+
+    for (const annotation of matches) {
+      if (seen.has(annotation.key)) {
+        continue;
+      }
+
+      seen.add(annotation.key);
+      annotations.push(annotation);
+    }
+  }
+
+  return annotations;
+}
+
+function annotationCountForImage(image) {
+  return annotationsByImage.value.get(image.name)?.length ?? 0;
+}
+
+function annotationStyle(annotation, index) {
+  const width = previewImageSize.value.width || annotation.imageWidth || 1;
+  const height = previewImageSize.value.height || annotation.imageHeight || 1;
+  const palette = ['#60a5fa', '#f59e0b', '#22c55e', '#f43f5e', '#a78bfa', '#14b8a6'];
+
+  return {
+    left: `${(annotation.x / width) * 100}%`,
+    top: `${(annotation.y / height) * 100}%`,
+    width: `${(annotation.width / width) * 100}%`,
+    height: `${(annotation.height / height) * 100}%`,
+    '--bbox-accent': palette[index % palette.length],
+  };
+}
+
+function onPreviewImageLoad(event) {
+  previewImageSize.value = {
+    width: event.target.naturalWidth || 0,
+    height: event.target.naturalHeight || 0,
+  };
 }
 
 function applyCsvSelection() {
@@ -415,11 +607,13 @@ async function loadSelectedCsvFile() {
 
 function open(image) {
   activeImage.value = image;
+  previewImageSize.value = { width: 0, height: 0 };
   dialogRef.value?.showModal();
 }
 
 function close() {
   activeImage.value = null;
+  previewImageSize.value = { width: 0, height: 0 };
   dialogRef.value?.close();
 }
 

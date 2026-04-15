@@ -271,6 +271,15 @@ h1 {
   color: inherit;
 }
 
+.preview-stage {
+  position: relative;
+  width: 100%;
+  display: inline-block;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #090c10;
+}
+
 .preview::backdrop {
   background: rgba(0, 0, 0, 0.75);
 }
@@ -278,10 +287,41 @@ h1 {
 .preview img {
   display: block;
   width: 100%;
+  height: auto;
   max-height: 76vh;
-  object-fit: contain;
-  border-radius: 18px;
   background: #090c10;
+}
+
+.bbox-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.bbox-box {
+  position: absolute;
+  border: 3px solid var(--bbox-accent, #60a5fa);
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28) inset, 0 0 0 1px rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--bbox-accent, #60a5fa) 14%, transparent);
+}
+
+.bbox-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translateY(-100%);
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bbox-accent, #60a5fa) 85%, #000 15%);
+  color: #f8fafc;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .preview-meta {
@@ -315,5 +355,9 @@ h1 {
 
   .toolbar {
     align-items: stretch;
+  }
+
+  .preview-stage {
+    width: 100%;
   }
 }
