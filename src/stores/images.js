@@ -1,31 +1,33 @@
 import { defineStore } from 'pinia';
+import { ref } from 'vue';
+import { getImages } from '../services/imagesApi';
 
-export const useImagesStore = defineStore('images', {
-  state: () => ({
-    folderLabel: 'data/data_webapp_subsample/with_doublication/images',
-    images: [],
-    loading: true,
-    error: '',
-  }),
-  actions: {
-    async reload() {
-      this.loading = true;
-      this.error = '';
+export const useImagesStore = defineStore('images', () => {
+  const folderLabel = ref('data/data_webapp_subsample/with_doublication/images');
+  const images = ref([]);
+  const loading = ref(true);
+  const error = ref('');
 
-      try {
-        const response = await fetch('/api/images');
-        if (!response.ok) {
-          throw new Error(`Request failed with status ${response.status}`);
-        }
+  const reload = async () => {
+    loading.value = true;
+    error.value = '';
 
-        const payload = await response.json();
-        this.folderLabel = payload.folder ?? this.folderLabel;
-        this.images = payload.images ?? [];
-      } catch (err) {
-        this.error = err instanceof Error ? err.message : 'Failed to load images.';
-      } finally {
-        this.loading = false;
-      }
-    },
-  },
+    try {
+      const data = await getImages();
+      folderLabel.value = data.folder ?? folderLabel.value;
+      images.value = data.images ?? [];
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : 'Failed to load images.';
+    } finally {
+      loading.value = false;
+    }
+  };
+
+  return {
+    folderLabel,
+    images,
+    loading,
+    error,
+    reload,
+  };
 });
