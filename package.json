@@ -1,0 +1,23 @@
+{
+  "name": "annotations-image-gallery",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"bun run dev:server\" \"bun run dev:client\"",
+    "dev:client": "vite",
+    "dev:server": "bun server/index.js",
+    "build": "vite build",
+    "start": "bun server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pinia": "^2.1.7",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "concurrently": "^9.1.2",
+    "vite": "^6.2.4"
+  }
+}

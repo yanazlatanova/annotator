@@ -1,0 +1,16 @@
+# Tick image gallery
+
+Small Vue 3 app for browsing all images from the local folder:
+
+`data/data_webapp_subsample/with_doublication/images`
+
+## Setup
+
+1. Install dependencies
+2. Run `bun run dev`
+
+The app uses a local Express server to list and serve the images, while Vite handles the frontend.
+
+## Configuration
+
+To point at a different folder, set `IMAGE_DIR` before starting the server.
