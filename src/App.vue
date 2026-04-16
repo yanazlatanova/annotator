@@ -108,6 +108,79 @@
       <p v-else-if="csvInfo" class="notice csv-notice">{{ csvInfo }}</p>
     </section>
 
+    <section class="crop-panel">
+      <div class="crop-panel-header">
+        <div>
+          <p class="eyebrow">Batch crop</p>
+          <h2>Crop annotations into files</h2>
+          <p class="panel-copy">
+            Choose a source folder, a CSV file, and a destination folder. The server will crop every row and show live progress.
+          </p>
+        </div>
+      </div>
+
+      <div class="crop-grid">
+        <label class="search-box">
+          <span>Source folder</span>
+          <input v-model.trim="cropSourceDir" type="text" placeholder="data/data_webapp_subsample/with_doublication/images" />
+        </label>
+
+        <label class="search-box">
+          <span>CSV file</span>
+          <select v-model="cropCsvFile" :disabled="!csvFiles.length || csvLoading">
+            <option value="" disabled>Select a CSV file</option>
+            <option v-for="file in csvFiles" :key="`crop-${file.relativePath}`" :value="file.relativePath">
+              {{ file.relativePath }}
+            </option>
+          </select>
+        </label>
+
+        <label class="search-box">
+          <span>Destination folder</span>
+          <input v-model.trim="cropDestinationDir" type="text" placeholder="data/cropped" />
+        </label>
+
+        <label class="search-box">
+          <span>Image column</span>
+          <input
+            v-model.trim="cropImageColumn"
+            type="text"
+            list="crop-columns"
+            placeholder="e.g. image_name"
+          />
+          <datalist id="crop-columns">
+            <option v-for="header in csvHeaders" :key="`crop-${header}`" :value="header" />
+          </datalist>
+        </label>
+      </div>
+
+      <div class="crop-actions">
+        <button class="secondary" @click="startCropJob" :disabled="cropRunning || !cropCsvFile || !cropSourceDir || !cropDestinationDir">
+          {{ cropRunning ? 'Cropping…' : 'Crop all' }}
+        </button>
+        <button class="secondary" @click="refreshCropJob" :disabled="!cropJobId || cropRunning">
+          Refresh status
+        </button>
+      </div>
+
+      <div v-if="cropJobId || cropRunning || cropStatusMessage || cropError" class="crop-status">
+        <div class="crop-status-row">
+          <strong>{{ cropStatusLabel }}</strong>
+          <span>{{ cropProgress.processed }} / {{ cropProgress.total || cropProgress.processed }} rows</span>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <div class="progress-fill" :style="{ width: `${cropProgress.percent}%` }"></div>
+        </div>
+        <div class="crop-status-row compact">
+          <span>Created: {{ cropProgress.created }}</span>
+          <span>Skipped: {{ cropProgress.skipped }}</span>
+          <span>Failed: {{ cropProgress.failed }}</span>
+        </div>
+        <p v-if="cropError" class="notice error crop-notice">{{ cropError }}</p>
+        <p v-else class="notice crop-notice">{{ cropStatusMessageText }}</p>
+      </div>
+    </section>
+
     <section v-if="error" class="notice error">
       {{ error }}
     </section>
@@ -289,10 +362,10 @@
 
 <script setup>
 import Papa from 'papaparse';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useImagesStore } from './stores/images';
-import { getCsvFile, getCsvFiles, deleteAnnotation, saveAnnotation } from './services/imagesApi';
+import { getCsvFile, getCsvFiles, deleteAnnotation, saveAnnotation, startCropJob as apiStartCropJob, getCropJob } from './services/imagesApi';
 
 const imagesStore = useImagesStore();
 const { folderLabel, images, loading, error } = storeToRefs(imagesStore);
@@ -305,6 +378,21 @@ const activeTab = ref('matched');
 const badImageNames = ref(loadBadImageNames());
 const csvFiles = ref([]);
 const selectedCsvFile = ref('');
+const cropSourceDir = ref(folderLabel.value);
+const cropCsvFile = ref('');
+const cropDestinationDir = ref('data/cropped');
+const cropImageColumn = ref('image_name');
+const cropJobId = ref('');
+const cropJobStatus = ref('idle');
+const cropStatusMessage = ref('');
+const cropError = ref('');
+const cropProgressState = ref({
+  total: 0,
+  processed: 0,
+  created: 0,
+  skipped: 0,
+  failed: 0,
+});
 const csvLoading = ref(false);
 const csvRows = ref([]);
 const csvHeaders = ref([]);
@@ -498,7 +586,147 @@ const annotationDraftStyle = computed(() => {
   );
 });
 
+const cropRunning = computed(() => cropJobStatus.value === 'queued' || cropJobStatus.value === 'running');
+
+const cropProgress = computed(() => {
+  const total = Number(cropProgressState.value.total) || 0;
+  const processed = Number(cropProgressState.value.processed) || 0;
+  const created = Number(cropProgressState.value.created) || 0;
+  const skipped = Number(cropProgressState.value.skipped) || 0;
+  const failed = Number(cropProgressState.value.failed) || 0;
+  const percent = total > 0
+    ? Math.min(100, Math.round((processed / total) * 100))
+    : (cropJobStatus.value === 'completed' ? 100 : 0);
+
+  return {
+    total,
+    processed,
+    created,
+    skipped,
+    failed,
+    percent,
+  };
+});
+
+const cropStatusLabel = computed(() => {
+  if (cropJobStatus.value === 'running' || cropJobStatus.value === 'queued') {
+    return 'Cropping in progress';
+  }
+
+  if (cropJobStatus.value === 'completed') {
+    return 'Crop job complete';
+  }
+
+  if (cropJobStatus.value === 'failed') {
+    return 'Crop job failed';
+  }
+
+  return 'Crop job idle';
+});
+
+const cropStatusMessageText = computed(() => {
+  if (cropError.value) {
+    return cropError.value;
+  }
+
+  return cropStatusMessage.value || 'Ready to crop the selected CSV rows.';
+});
+
 const reload = () => imagesStore.reload();
+
+let cropPollTimer = null;
+
+function stopCropPolling() {
+  if (cropPollTimer) {
+    clearInterval(cropPollTimer);
+    cropPollTimer = null;
+  }
+}
+
+function applyCropJob(job) {
+  if (!job) {
+    return;
+  }
+
+  cropJobId.value = job.id || cropJobId.value;
+  cropJobStatus.value = job.status || 'idle';
+  cropStatusMessage.value = job.message || '';
+  cropError.value = job.status === 'failed' ? (job.error || job.message || 'Crop job failed.') : '';
+  cropProgressState.value = {
+    total: Number(job.total) || 0,
+    processed: Number(job.processed) || 0,
+    created: Number(job.created) || 0,
+    skipped: Number(job.skipped) || 0,
+    failed: Number(job.failed) || 0,
+  };
+}
+
+async function refreshCropJob() {
+  if (!cropJobId.value) {
+    return;
+  }
+
+  try {
+    const data = await getCropJob(cropJobId.value);
+    applyCropJob(data.job);
+
+    if (!cropRunning.value) {
+      stopCropPolling();
+    }
+  } catch (error) {
+    cropError.value = error instanceof Error ? error.message : 'Failed to load crop job status.';
+    stopCropPolling();
+  }
+}
+
+function startCropPolling() {
+  stopCropPolling();
+  cropPollTimer = window.setInterval(() => {
+    void refreshCropJob();
+  }, 1000);
+}
+
+async function startCropJob() {
+  cropError.value = '';
+  cropStatusMessage.value = '';
+
+  if (!cropCsvFile.value) {
+    cropError.value = 'Select a CSV file before cropping.';
+    return;
+  }
+
+  if (!cropSourceDir.value.trim()) {
+    cropError.value = 'Select a source folder before cropping.';
+    return;
+  }
+
+  if (!cropDestinationDir.value.trim()) {
+    cropError.value = 'Select a destination folder before cropping.';
+    return;
+  }
+
+  stopCropPolling();
+
+  try {
+    const data = await apiStartCropJob({
+      sourceDir: cropSourceDir.value.trim(),
+      destinationDir: cropDestinationDir.value.trim(),
+      csvFile: cropCsvFile.value,
+      imageColumn: cropImageColumn.value.trim(),
+    });
+
+    applyCropJob(data.job);
+    cropStatusMessage.value = data.job?.message || 'Crop job started.';
+
+    if (cropRunning.value) {
+      startCropPolling();
+      await refreshCropJob();
+    }
+  } catch (error) {
+    cropError.value = error instanceof Error ? error.message : 'Failed to start crop job.';
+    cropJobStatus.value = 'failed';
+  }
+}
 
 function createAnnotationDraft(source = {}) {
   return {
@@ -1257,9 +1485,25 @@ onMounted(() => {
   loadCsvFiles();
 });
 
+onBeforeUnmount(() => {
+  stopCropPolling();
+});
+
 watch(images, () => {
   if (csvRows.value.length && csvColumnName.value) {
     applyCsvSelection();
+  }
+});
+
+watch(folderLabel, (value, previousValue) => {
+  if (!cropSourceDir.value.trim() || cropSourceDir.value === previousValue) {
+    cropSourceDir.value = value;
+  }
+});
+
+watch(selectedCsvFile, (value) => {
+  if (!cropCsvFile.value) {
+    cropCsvFile.value = value;
   }
 });
 

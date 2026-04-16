@@ -1,8 +1,10 @@
 import express from 'express';
 import fs from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Papa from 'papaparse';
+import sharp from 'sharp';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +25,357 @@ const csvImageColumn = process.env.CSV_IMAGE_COLUMN ?? 'image_name';
 
 const imageDir = path.resolve(process.env.IMAGE_DIR ?? defaultImageDir);
 const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff']);
+const defaultCropDir = path.join(rootDir, 'data', 'cropped');
+
+const cropJobs = new Map();
+
+function normalizeToken(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+function toBaseName(value) {
+  return String(value ?? '').trim().replaceAll('\\', '/').split('/').pop() ?? '';
+}
+
+function withoutExtension(value) {
+  const base = String(value ?? '').trim();
+  const lastDot = base.lastIndexOf('.');
+  return lastDot > 0 ? base.slice(0, lastDot) : base;
+}
+
+function getValueTokens(value) {
+  const tokens = new Set();
+  const candidates = [value, toBaseName(value), withoutExtension(value), withoutExtension(toBaseName(value))];
+
+  for (const candidate of candidates) {
+    const token = normalizeToken(candidate);
+    if (token) {
+      tokens.add(token);
+    }
+  }
+
+  return tokens;
+}
+
+function resolvePathWithinBase(inputPath, baseDir, fallbackPath = '') {
+  const requested = String(inputPath ?? '').trim();
+  const target = requested || fallbackPath;
+  if (!target) {
+    throw new Error('A path is required.');
+  }
+
+  const resolved = path.resolve(baseDir, target.replaceAll('\\', '/'));
+  const relativePath = path.relative(baseDir, resolved);
+
+  if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+    throw new Error(`Invalid path: ${target}`);
+  }
+
+  return resolved;
+}
+
+function getCropJobSnapshot(job) {
+  if (!job) {
+    return null;
+  }
+
+  return {
+    id: job.id,
+    status: job.status,
+    sourceDir: job.sourceDir,
+    destinationDir: job.destinationDir,
+    csvFile: job.csvFile,
+    total: job.total,
+    processed: job.processed,
+    created: job.created,
+    skipped: job.skipped,
+    failed: job.failed,
+    currentFile: job.currentFile,
+    message: job.message,
+    error: job.error,
+    startedAt: job.startedAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+  };
+}
+
+function updateCropJob(job, patch) {
+  Object.assign(job, patch, { updatedAt: new Date().toISOString() });
+}
+
+async function collectImageFiles(dir, baseDir, found = []) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      await collectImageFiles(fullPath, baseDir, found);
+      continue;
+    }
+
+    if (!entry.isFile()) {
+      continue;
+    }
+
+    const extension = path.extname(entry.name).toLowerCase();
+    if (!imageExtensions.has(extension)) {
+      continue;
+    }
+
+    const relativePath = path.relative(baseDir, fullPath).split(path.sep).join('/');
+
+    found.push({
+      fullPath,
+      name: entry.name,
+      relativePath,
+      extension: extension.slice(1),
+    });
+  }
+
+  return found;
+}
+
+function buildHeaderResolver(headers) {
+  const normalizedHeaders = new Map(headers.map((header) => [String(header).trim().toLowerCase(), header]));
+
+  return (candidates, fallback = '') => {
+    for (const candidate of candidates ?? []) {
+      const key = String(candidate ?? '').trim().toLowerCase();
+      if (key && normalizedHeaders.has(key)) {
+        return normalizedHeaders.get(key);
+      }
+    }
+
+    if (fallback) {
+      const fallbackKey = String(fallback).trim().toLowerCase();
+      if (fallbackKey && normalizedHeaders.has(fallbackKey)) {
+        return normalizedHeaders.get(fallbackKey);
+      }
+    }
+
+    return '';
+  };
+}
+
+async function loadCropRows(csvPath) {
+  const csvContent = await fs.readFile(csvPath, 'utf8');
+  const parsed = Papa.parse(csvContent, {
+    header: true,
+    skipEmptyLines: true,
+  });
+
+  if (!Array.isArray(parsed.data) || !Array.isArray(parsed.meta?.fields) || !parsed.meta.fields.length) {
+    throw new Error('Failed to parse CSV file.');
+  }
+
+  return {
+    rows: parsed.data.map((row) => ({ ...row })),
+    headers: [...parsed.meta.fields],
+  };
+}
+
+function resolveSourceImage(imageValue, lookup) {
+  for (const token of getValueTokens(imageValue)) {
+    if (lookup.has(token)) {
+      return lookup.get(token);
+    }
+  }
+
+  return null;
+}
+
+function clampCropBox(box, metadata) {
+  const imageWidth = Number(metadata?.width) || 0;
+  const imageHeight = Number(metadata?.height) || 0;
+
+  if (imageWidth <= 0 || imageHeight <= 0) {
+    return null;
+  }
+
+  const left = Math.max(0, Math.min(Math.floor(box.left), imageWidth - 1));
+  const top = Math.max(0, Math.min(Math.floor(box.top), imageHeight - 1));
+  const width = Math.max(1, Math.min(Math.round(box.width), imageWidth - left));
+  const height = Math.max(1, Math.min(Math.round(box.height), imageHeight - top));
+
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+
+  return { left, top, width, height };
+}
+
+async function runCropJob(jobId, options) {
+  const job = cropJobs.get(jobId);
+  if (!job) {
+    return;
+  }
+
+  try {
+    const sourceDir = resolvePathWithinBase(options.sourceDir, rootDir, imageDir);
+    const destinationDir = resolvePathWithinBase(options.destinationDir, rootDir, defaultCropDir);
+    const csvPath = resolvePathWithinBase(options.csvFile, csvDir, defaultCsvFile);
+
+    updateCropJob(job, {
+      status: 'running',
+      sourceDir,
+      destinationDir,
+      csvFile: csvPath,
+      message: 'Loading CSV and source images...',
+    });
+
+    const sourceStats = await fs.stat(sourceDir);
+    if (!sourceStats.isDirectory()) {
+      throw new Error(`Source folder is not a directory: ${sourceDir}`);
+    }
+
+    await fs.mkdir(destinationDir, { recursive: true });
+
+    const { rows, headers } = await loadCropRows(csvPath);
+    const headerResolver = buildHeaderResolver(headers);
+
+    const resolvedImageHeader = headerResolver(
+      [options.imageColumn, options.preferredHeaders?.image, 'image_name', 'image', 'filename', 'file_name', 'name'],
+      csvImageColumn,
+    );
+    const resolvedXHeader = headerResolver([options.preferredHeaders?.x, 'bbox_x', 'x', 'xmin', 'left']);
+    const resolvedYHeader = headerResolver([options.preferredHeaders?.y, 'bbox_y', 'y', 'ymin', 'top']);
+    const resolvedWidthHeader = headerResolver([options.preferredHeaders?.width, 'bbox_width', 'width', 'w']);
+    const resolvedHeightHeader = headerResolver([options.preferredHeaders?.height, 'bbox_height', 'height', 'h']);
+
+    if (!resolvedImageHeader || !resolvedXHeader || !resolvedYHeader || !resolvedWidthHeader || !resolvedHeightHeader) {
+      throw new Error('The selected CSV does not contain required annotation headers (image, x, y, width, height).');
+    }
+
+    const imageFiles = await collectImageFiles(sourceDir, sourceDir);
+    const imageLookup = new Map();
+
+    for (const file of imageFiles) {
+      for (const token of getValueTokens(file.relativePath)) {
+        if (!imageLookup.has(token)) {
+          imageLookup.set(token, file);
+        }
+      }
+
+      for (const token of getValueTokens(file.name)) {
+        if (!imageLookup.has(token)) {
+          imageLookup.set(token, file);
+        }
+      }
+    }
+
+    const metadataCache = new Map();
+
+    const getMetadata = async (fullPath) => {
+      if (!metadataCache.has(fullPath)) {
+        metadataCache.set(fullPath, sharp(fullPath).metadata());
+      }
+
+      return metadataCache.get(fullPath);
+    };
+
+    updateCropJob(job, {
+      total: rows.length,
+      processed: 0,
+      created: 0,
+      skipped: 0,
+      failed: 0,
+      message: `Cropping ${rows.length} row${rows.length === 1 ? '' : 's'}...`,
+    });
+
+    if (!rows.length) {
+      updateCropJob(job, {
+        status: 'completed',
+        message: 'No rows found in the selected CSV file.',
+        finishedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      const imageValue = row?.[resolvedImageHeader];
+
+      updateCropJob(job, {
+        processed: index + 1,
+        currentFile: String(imageValue ?? '').trim(),
+        message: `Cropping ${index + 1} / ${rows.length}...`,
+      });
+
+      const sourceImage = resolveSourceImage(imageValue, imageLookup);
+      if (!sourceImage) {
+        updateCropJob(job, {
+          failed: job.failed + 1,
+          skipped: job.skipped + 1,
+          message: `Missing source image for ${String(imageValue ?? '').trim() || 'unknown row'}.`,
+        });
+        continue;
+      }
+
+      const x = Number(row?.[resolvedXHeader]);
+      const y = Number(row?.[resolvedYHeader]);
+      const width = Number(row?.[resolvedWidthHeader]);
+      const height = Number(row?.[resolvedHeightHeader]);
+
+      if (![x, y, width, height].every((value) => Number.isFinite(value)) || width <= 0 || height <= 0) {
+        updateCropJob(job, {
+          failed: job.failed + 1,
+          skipped: job.skipped + 1,
+          message: `Invalid crop coordinates for ${sourceImage.relativePath}.`,
+        });
+        continue;
+      }
+
+      try {
+        const metadata = await getMetadata(sourceImage.fullPath);
+        const cropBox = clampCropBox({ left: x, top: y, width, height }, metadata);
+
+        if (!cropBox) {
+          updateCropJob(job, {
+            failed: job.failed + 1,
+            skipped: job.skipped + 1,
+            message: `Crop box is outside the image bounds for ${sourceImage.relativePath}.`,
+          });
+          continue;
+        }
+
+        const outputPath = path.join(destinationDir, path.basename(sourceImage.relativePath));
+
+        await sharp(sourceImage.fullPath)
+          .extract(cropBox)
+          .toFile(outputPath);
+
+        updateCropJob(job, {
+          created: job.created + 1,
+          message: `Saved ${path.basename(outputPath)} from ${sourceImage.relativePath}.`,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to crop image.';
+        updateCropJob(job, {
+          failed: job.failed + 1,
+          message,
+          error: message,
+        });
+      }
+    }
+
+    updateCropJob(job, {
+      status: 'completed',
+      processed: rows.length,
+      currentFile: '',
+      message: `Finished cropping ${job.created} image${job.created === 1 ? '' : 's'}.`,
+      finishedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to crop images.';
+    updateCropJob(job, {
+      status: 'failed',
+      error: message,
+      message,
+      finishedAt: new Date().toISOString(),
+    });
+  }
+}
 
 async function collectImages(dir, baseDir, found = []) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -172,6 +525,63 @@ app.get('/api/csv', async (req, res) => {
     const message = error instanceof Error ? error.message : 'Failed to read CSV file.';
     res.status(500).json({ error: message, column: csvImageColumn });
   }
+});
+
+app.post('/api/crops/generate', async (req, res) => {
+  try {
+    const jobId = randomUUID();
+    const job = {
+      id: jobId,
+      status: 'queued',
+      sourceDir: '',
+      destinationDir: '',
+      csvFile: '',
+      total: 0,
+      processed: 0,
+      created: 0,
+      skipped: 0,
+      failed: 0,
+      currentFile: '',
+      message: 'Starting crop job...',
+      error: '',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      finishedAt: '',
+    };
+
+    cropJobs.set(jobId, job);
+
+    const { sourceDir, destinationDir, csvFile, imageColumn, preferredHeaders } = req.body ?? {};
+
+    queueMicrotask(() => {
+      runCropJob(jobId, {
+        sourceDir,
+        destinationDir,
+        csvFile,
+        imageColumn,
+        preferredHeaders,
+      });
+    });
+
+    res.status(202).json({
+      success: true,
+      jobId,
+      job: getCropJobSnapshot(job),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to start crop job.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.get('/api/crops/:jobId', async (req, res) => {
+  const job = cropJobs.get(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ error: 'Crop job not found.' });
+    return;
+  }
+
+  res.json({ success: true, job: getCropJobSnapshot(job) });
 });
 
 app.post('/api/delete-annotation', async (req, res) => {
