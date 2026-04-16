@@ -63,6 +63,9 @@
       <button class="tab" :class="{ active: activeTab === 'bad' }" @click="activeTab = 'bad'">
         Bad annotation <span>({{ badImages.length }})</span>
       </button>
+      <button class="tab" :class="{ active: activeTab === 'multi' }" @click="activeTab = 'multi'">
+        Multiple annotations <span>({{ multiAnnotationImages.length }})</span>
+      </button>
     </section>
 
     <section class="csv-panel">
@@ -115,7 +118,7 @@
     <section v-else class="gallery">
       <p v-if="!visibleImages.length" class="notice empty-state">
         No images to show in the
-        {{ activeTab === 'matched' ? 'CSV matched' : activeTab === 'missing' ? 'not in CSV' : 'bad annotation' }} tab.
+        {{ activeTab === 'matched' ? 'CSV matched' : activeTab === 'missing' ? 'not in CSV' : activeTab === 'bad' ? 'bad annotation' : 'multiple annotations' }} tab.
       </p>
       <button
         v-for="image in visibleImages"
@@ -317,6 +320,8 @@ const matchedImages = computed(() => filteredImages.value.filter((image) => isIm
 
 const missingImages = computed(() => filteredImages.value.filter((image) => !isImageSelected(image) && !isImageBad(image)));
 
+const multiAnnotationImages = computed(() => filteredImages.value.filter((image) => annotationCountForImage(image) > 1));
+
 const visibleImages = computed(() => {
   if (activeTab.value === 'missing') {
     return missingImages.value;
@@ -324,6 +329,10 @@ const visibleImages = computed(() => {
 
   if (activeTab.value === 'bad') {
     return badImages.value;
+  }
+
+  if (activeTab.value === 'multi') {
+    return multiAnnotationImages.value;
   }
 
   return matchedImages.value;
