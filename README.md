@@ -12,7 +12,8 @@ Small Vue 3 app for browsing all images from the local folder:
 ```bash
 rclone config create ticks box
 rclone copy ticks:tick-triage/ ./data/ --progress
-uv sync
+or 
+rclone copy ticks:tick-triage/data_webapp_subsample/with_doublication/images ./data/data_webapp_subsample/with_doublication/images --progress
 ```
 2. Run `bun run dev`
 
