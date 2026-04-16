@@ -137,48 +137,50 @@
       </button>
     </section>
 
-    <dialog ref="dialogRef" class="preview" @click.self="close">
-      <div v-if="activeImage" class="preview-stage" @click="handlePreviewClick">
-        <button class="preview-nav preview-nav-left" type="button" @click.stop="showPreviousImage" aria-label="Previous image">
-          ‹
-        </button>
-        <button class="preview-nav preview-nav-right" type="button" @click.stop="showNextImage" aria-label="Next image">
-          ›
-        </button>
-        <img
-          :src="activeImage.url"
-          :alt="activeImage.name"
-          :width="previewImageSize.width || undefined"
-          :height="previewImageSize.height || undefined"
-          @load="onPreviewImageLoad"
-        />
-        <div v-if="activeAnnotations.length" class="bbox-layer">
-          <div
-            v-for="(annotation, index) in activeAnnotations"
-            :key="annotation.key"
-            class="bbox-box"
-            :style="annotationStyle(annotation, index)"
-          >
-            <span class="bbox-label">
-              {{ annotation.labelName || 'bbox' }}
-            </span>
+    <dialog ref="dialogRef" class="preview" @click.self="close" @keydown="handleDialogKeydown">
+      <button class="preview-nav preview-nav-left" type="button" @click.stop="showPreviousImage" aria-label="Previous image">
+        ‹
+      </button>
+      <div class="preview-content">
+        <div v-if="activeImage" class="preview-stage">
+          <img
+            :src="activeImage.url"
+            :alt="activeImage.name"
+            :width="previewImageSize.width || undefined"
+            :height="previewImageSize.height || undefined"
+            @load="onPreviewImageLoad"
+          />
+          <div v-if="activeAnnotations.length" class="bbox-layer">
+            <div
+              v-for="(annotation, index) in activeAnnotations"
+              :key="annotation.key"
+              class="bbox-box"
+              :style="annotationStyle(annotation, index)"
+            >
+              <span class="bbox-label">
+                {{ annotation.labelName || 'bbox' }}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="preview-meta" v-if="activeImage">
+          <div>
+            <strong>{{ activeImage.name }}</strong>
+            <p>
+              <span class="image-counter">{{ currentImagePosition.current }} / {{ currentImagePosition.total }}</span> · {{ activeImage.url }} · {{ activeAnnotations.length }} box{{ activeAnnotations.length === 1 ? '' : 'es' }}
+            </p>
+          </div>
+          <div class="preview-actions">
+            <button class="secondary" :class="{ danger: isActiveImageBad }" @click="toggleBadAnnotation">
+              {{ isActiveImageBad ? 'Unmark bad' : 'Mark bad annotation' }}
+            </button>
+            <button class="secondary" @click="close">Close</button>
           </div>
         </div>
       </div>
-      <div class="preview-meta" v-if="activeImage">
-        <div>
-          <strong>{{ activeImage.name }}</strong>
-          <p>
-            {{ activeImage.url }} · {{ activeAnnotations.length }} box{{ activeAnnotations.length === 1 ? '' : 'es' }}
-          </p>
-        </div>
-        <div class="preview-actions">
-          <button class="secondary" :class="{ danger: isActiveImageBad }" @click="toggleBadAnnotation">
-            {{ isActiveImageBad ? 'Unmark bad' : 'Mark bad annotation' }}
-          </button>
-          <button class="secondary" @click="close">Close</button>
-        </div>
-      </div>
+      <button class="preview-nav preview-nav-right" type="button" @click.stop="showNextImage" aria-label="Next image">
+        ›
+      </button>
     </dialog>
   </div>
 </template>
@@ -341,6 +343,14 @@ const visibleImages = computed(() => {
 const activeImageKey = computed(() => getImageKey(activeImage.value));
 
 const isActiveImageBad = computed(() => (activeImage.value ? isImageBad(activeImage.value) : false));
+
+const currentImagePosition = computed(() => {
+  const index = getVisibleImageIndex();
+  return {
+    current: index >= 0 ? index + 1 : 0,
+    total: visibleImages.value.length,
+  };
+});
 
 const reload = () => imagesStore.reload();
 
@@ -603,14 +613,12 @@ function showPreviousImage() {
   open(visibleImages.value[previousIndex]);
 }
 
-function handlePreviewClick(event) {
-  const stage = event.currentTarget;
-  const bounds = stage.getBoundingClientRect();
-  const clickX = event.clientX - bounds.left;
-
-  if (clickX >= bounds.width / 2) {
+function handleDialogKeydown(event) {
+  if (event.key === 'ArrowRight') {
+    event.preventDefault();
     showNextImage();
-  } else {
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault();
     showPreviousImage();
   }
 }
