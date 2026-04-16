@@ -27,6 +27,10 @@
           <span class="stat-label">Annotated</span>
           <span class="stat-value">{{ annotatedImagesCount }}</span>
         </div>
+        <div class="stats-row">
+          <span class="stat-label">Bad</span>
+          <span class="stat-value">{{ badImagesCount }}</span>
+        </div>
       </div>
     </header>
 
@@ -55,6 +59,9 @@
       </button>
       <button class="tab" :class="{ active: activeTab === 'missing' }" @click="activeTab = 'missing'">
         Not in CSV <span>({{ missingImages.length }})</span>
+      </button>
+      <button class="tab" :class="{ active: activeTab === 'bad' }" @click="activeTab = 'bad'">
+        Bad annotation <span>({{ badImages.length }})</span>
       </button>
     </section>
 
@@ -107,7 +114,8 @@
 
     <section v-else class="gallery">
       <p v-if="!visibleImages.length" class="notice empty-state">
-        No images to show in the {{ activeTab === 'matched' ? 'CSV matched' : 'not in CSV' }} tab.
+        No images to show in the
+        {{ activeTab === 'matched' ? 'CSV matched' : activeTab === 'missing' ? 'not in CSV' : 'bad annotation' }} tab.
       </p>
       <button
         v-for="image in visibleImages"
@@ -127,10 +135,18 @@
     </section>
 
     <dialog ref="dialogRef" class="preview" @click.self="close">
-      <div v-if="activeImage" class="preview-stage">
+      <div v-if="activeImage" class="preview-stage" @click="handlePreviewClick">
+        <button class="preview-nav preview-nav-left" type="button" @click.stop="showPreviousImage" aria-label="Previous image">
+          ‹
+        </button>
+        <button class="preview-nav preview-nav-right" type="button" @click.stop="showNextImage" aria-label="Next image">
+          ›
+        </button>
         <img
           :src="activeImage.url"
           :alt="activeImage.name"
+          :width="previewImageSize.width || undefined"
+          :height="previewImageSize.height || undefined"
           @load="onPreviewImageLoad"
         />
         <div v-if="activeAnnotations.length" class="bbox-layer">
@@ -153,7 +169,12 @@
             {{ activeImage.url }} · {{ activeAnnotations.length }} box{{ activeAnnotations.length === 1 ? '' : 'es' }}
           </p>
         </div>
-        <button class="secondary" @click="close">Close</button>
+        <div class="preview-actions">
+          <button class="secondary" :class="{ danger: isActiveImageBad }" @click="toggleBadAnnotation">
+            {{ isActiveImageBad ? 'Unmark bad' : 'Mark bad annotation' }}
+          </button>
+          <button class="secondary" @click="close">Close</button>
+        </div>
       </div>
     </dialog>
   </div>
@@ -173,6 +194,7 @@ const sortBy = ref('name');
 const activeImage = ref(null);
 const dialogRef = ref(null);
 const activeTab = ref('matched');
+const badImageNames = ref(loadBadImageNames());
 const csvFiles = ref([]);
 const selectedCsvFile = ref('');
 const csvLoading = ref(false);
@@ -185,6 +207,10 @@ const selectedImageNames = ref(new Set());
 const previewImageSize = ref({ width: 0, height: 0 });
 
 const selectedCount = computed(() => selectedImageNames.value.size);
+
+const badImages = computed(() => filteredImages.value.filter((image) => isImageBad(image)));
+
+const badImagesCount = computed(() => badImageNames.value.size);
 
 const annotationHeaders = computed(() => ({
   image: resolveHeaderName(),
@@ -287,11 +313,25 @@ const filteredImages = computed(() => {
   });
 });
 
-const matchedImages = computed(() => filteredImages.value.filter((image) => isImageSelected(image)));
+const matchedImages = computed(() => filteredImages.value.filter((image) => isImageSelected(image) && !isImageBad(image)));
 
-const missingImages = computed(() => filteredImages.value.filter((image) => !isImageSelected(image)));
+const missingImages = computed(() => filteredImages.value.filter((image) => !isImageSelected(image) && !isImageBad(image)));
 
-const visibleImages = computed(() => (activeTab.value === 'missing' ? missingImages.value : matchedImages.value));
+const visibleImages = computed(() => {
+  if (activeTab.value === 'missing') {
+    return missingImages.value;
+  }
+
+  if (activeTab.value === 'bad') {
+    return badImages.value;
+  }
+
+  return matchedImages.value;
+});
+
+const activeImageKey = computed(() => getImageKey(activeImage.value));
+
+const isActiveImageBad = computed(() => (activeImage.value ? isImageBad(activeImage.value) : false));
 
 const reload = () => imagesStore.reload();
 
@@ -301,6 +341,14 @@ function normalizeToken(value) {
 
 function normalizePath(value) {
   return String(value ?? '').trim().replaceAll('\\', '/').toLowerCase();
+}
+
+function getImageKey(image) {
+  if (!image) {
+    return '';
+  }
+
+  return normalizeToken(image.relativePath ?? image.name);
 }
 
 function toBaseName(value) {
@@ -401,13 +449,39 @@ function resolveAnnotationsForImage(image) {
   return annotations;
 }
 
+function loadBadImageNames() {
+  try {
+    const raw = window.localStorage.getItem('tick-bad-images');
+    if (!raw) {
+      return new Set();
+    }
+
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.map((value) => normalizeToken(value)).filter(Boolean) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveBadImageNames() {
+  try {
+    window.localStorage.setItem('tick-bad-images', JSON.stringify([...badImageNames.value]));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function isImageBad(image) {
+  return badImageNames.value.has(getImageKey(image));
+}
+
 function annotationCountForImage(image) {
   return annotationsByImage.value.get(image.name)?.length ?? 0;
 }
 
 function annotationStyle(annotation, index) {
-  const width = previewImageSize.value.width || annotation.imageWidth || 1;
-  const height = previewImageSize.value.height || annotation.imageHeight || 1;
+  const width = annotation.imageWidth || previewImageSize.value.width || 1;
+  const height = annotation.imageHeight || previewImageSize.value.height || 1;
   const palette = ['#60a5fa', '#f59e0b', '#22c55e', '#f43f5e', '#a78bfa', '#14b8a6'];
 
   return {
@@ -488,6 +562,68 @@ function clearCsvSelection() {
 
 function isImageSelected(image) {
   return selectedImageNames.value.has(image.name);
+}
+
+function getVisibleImageIndex() {
+  if (!activeImage.value) {
+    return -1;
+  }
+
+  return visibleImages.value.findIndex((image) => getImageKey(image) === activeImageKey.value);
+}
+
+function showNextImage() {
+  if (!visibleImages.value.length) {
+    return;
+  }
+
+  const currentIndex = getVisibleImageIndex();
+  const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % visibleImages.value.length;
+  open(visibleImages.value[nextIndex]);
+}
+
+function showPreviousImage() {
+  if (!visibleImages.value.length) {
+    return;
+  }
+
+  const currentIndex = getVisibleImageIndex();
+  const previousIndex = currentIndex < 0
+    ? visibleImages.value.length - 1
+    : (currentIndex - 1 + visibleImages.value.length) % visibleImages.value.length;
+  open(visibleImages.value[previousIndex]);
+}
+
+function handlePreviewClick(event) {
+  const stage = event.currentTarget;
+  const bounds = stage.getBoundingClientRect();
+  const clickX = event.clientX - bounds.left;
+
+  if (clickX >= bounds.width / 2) {
+    showNextImage();
+  } else {
+    showPreviousImage();
+  }
+}
+
+function toggleBadAnnotation() {
+  if (!activeImage.value) {
+    return;
+  }
+
+  const key = getImageKey(activeImage.value);
+  if (!key) {
+    return;
+  }
+
+  const next = new Set(badImageNames.value);
+  if (next.has(key)) {
+    next.delete(key);
+  } else {
+    next.add(key);
+  }
+
+  badImageNames.value = next;
 }
 
 function parseCsvContent(content, sourceLabel, preferredColumn = '') {
@@ -608,13 +744,19 @@ async function loadSelectedCsvFile() {
 function open(image) {
   activeImage.value = image;
   previewImageSize.value = { width: 0, height: 0 };
-  dialogRef.value?.showModal();
+
+  if (!dialogRef.value?.open) {
+    dialogRef.value?.showModal();
+  }
 }
 
 function close() {
   activeImage.value = null;
   previewImageSize.value = { width: 0, height: 0 };
-  dialogRef.value?.close();
+
+  if (dialogRef.value?.open) {
+    dialogRef.value?.close();
+  }
 }
 
 onMounted(() => {
@@ -627,4 +769,6 @@ watch(images, () => {
     applyCsvSelection();
   }
 });
+
+watch(badImageNames, saveBadImageNames);
 </script>
