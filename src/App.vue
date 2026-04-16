@@ -53,7 +53,24 @@
       </button>
     </section>
 
-    <section class="tabs" v-if="!loading && images.length">
+    <section class="workspace-tabs">
+      <button
+        class="workspace-tab"
+        :class="{ active: activePage === 'browser' }"
+        @click="activePage = 'browser'"
+      >
+        Browse & annotate
+      </button>
+      <button
+        class="workspace-tab"
+        :class="{ active: activePage === 'crop' }"
+        @click="activePage = 'crop'"
+      >
+        Crop annotations to files
+      </button>
+    </section>
+
+    <section class="tabs" v-if="activePage === 'browser' && !loading && images.length">
       <button class="tab" :class="{ active: activeTab === 'matched' }" @click="activeTab = 'matched'">
         In CSV <span>({{ matchedImages.length }})</span>
       </button>
@@ -68,7 +85,7 @@
       </button>
     </section>
 
-    <section class="csv-panel">
+    <section class="csv-panel" v-if="activePage === 'browser'">
       <label class="search-box">
         <span>CSV file from /csv</span>
         <select v-model="selectedCsvFile" @change="loadSelectedCsvFile" :disabled="!csvFiles.length || csvLoading">
@@ -108,7 +125,7 @@
       <p v-else-if="csvInfo" class="notice csv-notice">{{ csvInfo }}</p>
     </section>
 
-    <section class="crop-panel">
+    <section class="crop-panel" v-if="activePage === 'crop'">
       <div class="crop-panel-header">
         <div>
           <p class="eyebrow">Batch crop</p>
@@ -181,17 +198,17 @@
       </div>
     </section>
 
-    <section v-if="error" class="notice error">
+    <section v-if="activePage === 'browser' && error" class="notice error">
       {{ error }}
     </section>
 
-    <section v-else-if="loading" class="notice">Loading images…</section>
+    <section v-else-if="activePage === 'browser' && loading" class="notice">Loading images…</section>
 
-    <section v-else-if="!images.length" class="notice">
+    <section v-else-if="activePage === 'browser' && !images.length" class="notice">
       No images were found in {{ folderLabel }}.
     </section>
 
-    <section v-else class="gallery">
+    <section v-else-if="activePage === 'browser'" class="gallery">
       <p v-if="!visibleImages.length" class="notice empty-state">
         No images to show in the
         {{ activeTab === 'matched' ? 'CSV matched' : activeTab === 'missing' ? 'not in CSV' : activeTab === 'bad' ? 'bad annotation' : 'multiple annotations' }} tab.
@@ -371,6 +388,7 @@ const imagesStore = useImagesStore();
 const { folderLabel, images, loading, error } = storeToRefs(imagesStore);
 const query = ref('');
 const sortBy = ref('name');
+const activePage = ref('browser');
 const activeImage = ref(null);
 const dialogRef = ref(null);
 const csvViewerDialogRef = ref(null);
