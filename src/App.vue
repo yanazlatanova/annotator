@@ -99,6 +99,9 @@
         <button class="secondary" @click="clearCsvSelection" :disabled="!selectedCount">
           Clear
         </button>
+        <button class="secondary" @click="openCsvViewer" :disabled="!csvRows.length || csvLoading">
+          View CSV
+        </button>
       </div>
 
       <p v-if="csvError" class="notice error csv-notice">{{ csvError }}</p>
@@ -182,6 +185,34 @@
         ›
       </button>
     </dialog>
+
+    <dialog ref="csvViewerDialogRef" class="csv-viewer-dialog" @click.self="closeCsvViewer">
+      <div class="csv-viewer-content">
+        <div class="csv-viewer-header">
+          <h2>CSV Data Preview</h2>
+          <button class="close-button" @click="closeCsvViewer" aria-label="Close">✕</button>
+        </div>
+        <div class="csv-viewer-table-wrapper" v-if="csvHeaders.length && csvRows.length">
+          <table class="csv-table">
+            <thead>
+              <tr>
+                <th v-for="header in csvHeaders" :key="header" class="csv-cell">
+                  {{ header }}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, rowIndex) in csvRows" :key="rowIndex">
+                <td v-for="header in csvHeaders" :key="`${rowIndex}-${header}`" class="csv-cell">
+                  {{ row[header] }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="notice">No CSV data to display</p>
+      </div>
+    </dialog>
   </div>
 </template>
 
@@ -198,6 +229,7 @@ const query = ref('');
 const sortBy = ref('name');
 const activeImage = ref(null);
 const dialogRef = ref(null);
+const csvViewerDialogRef = ref(null);
 const activeTab = ref('matched');
 const badImageNames = ref(loadBadImageNames());
 const csvFiles = ref([]);
@@ -765,6 +797,14 @@ function open(image) {
   if (!dialogRef.value?.open) {
     dialogRef.value?.showModal();
   }
+}
+
+function openCsvViewer() {
+  csvViewerDialogRef.value?.showModal();
+}
+
+function closeCsvViewer() {
+  csvViewerDialogRef.value?.close();
 }
 
 function close() {
