@@ -158,6 +158,7 @@
               v-for="(annotation, index) in activeAnnotations"
               :key="annotation.key"
               class="bbox-box"
+              :class="{ 'bbox-selected': index === activeAnnotationIndex }"
               :style="annotationStyle(annotation, index)"
             >
               <span class="bbox-label">
@@ -173,7 +174,19 @@
               <span class="image-counter">{{ currentImagePosition.current }} / {{ currentImagePosition.total }}</span> · {{ activeImage.url }} · {{ activeAnnotations.length }} box{{ activeAnnotations.length === 1 ? '' : 'es' }}
             </p>
           </div>
+          <div v-if="activeAnnotations.length > 1" class="annotation-nav">
+            <button class="secondary small" @click="showPreviousAnnotation" type="button">← Prev</button>
+            <span class="annotation-counter">Annotation {{ annotationPosition.current }} / {{ annotationPosition.total }}</span>
+            <button class="secondary small" @click="showNextAnnotation" type="button">Next →</button>
+          </div>
+          <div v-if="selectedAnnotation" class="annotation-info">
+            <p><strong>{{ selectedAnnotation.labelName || 'Annotation' }}</strong></p>
+            <p class="small">X: {{ selectedAnnotation.x }}, Y: {{ selectedAnnotation.y }}, W: {{ selectedAnnotation.width }}, H: {{ selectedAnnotation.height }}</p>
+          </div>
           <div class="preview-actions">
+            <button class="secondary danger" @click="deleteSelectedAnnotation" :disabled="!activeAnnotations.length || deletingAnnotation">
+              {{ deletingAnnotation ? 'Deleting…' : 'Delete annotation' }}
+            </button>
             <button class="secondary" :class="{ danger: isActiveImageBad }" @click="toggleBadAnnotation">
               {{ isActiveImageBad ? 'Unmark bad' : 'Mark bad annotation' }}
             </button>
@@ -221,7 +234,7 @@ import Papa from 'papaparse';
 import { computed, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useImagesStore } from './stores/images';
-import { getCsvFile, getCsvFiles } from './services/imagesApi';
+import { getCsvFile, getCsvFiles, deleteAnnotation } from './services/imagesApi';
 
 const imagesStore = useImagesStore();
 const { folderLabel, images, loading, error } = storeToRefs(imagesStore);
@@ -242,6 +255,8 @@ const csvError = ref('');
 const csvInfo = ref('');
 const selectedImageNames = ref(new Set());
 const previewImageSize = ref({ width: 0, height: 0 });
+const activeAnnotationIndex = ref(0);
+const deletingAnnotation = ref(false);
 
 const selectedCount = computed(() => selectedImageNames.value.size);
 
@@ -283,6 +298,8 @@ const annotationIndex = computed(() => {
 
     const annotation = {
       key: `${rowIndex}-${normalizeToken(rawImageValue)}-${x}-${y}-${width}-${height}`,
+      rowIndex,
+      csvRowData: row,
       labelName: String(row?.[headers.label] ?? '').trim(),
       x,
       y,
@@ -381,6 +398,20 @@ const currentImagePosition = computed(() => {
   return {
     current: index >= 0 ? index + 1 : 0,
     total: visibleImages.value.length,
+  };
+});
+
+const selectedAnnotation = computed(() => {
+  if (!activeAnnotations.value.length) {
+    return null;
+  }
+  return activeAnnotations.value[activeAnnotationIndex.value] ?? null;
+});
+
+const annotationPosition = computed(() => {
+  return {
+    current: activeAnnotations.value.length ? activeAnnotationIndex.value + 1 : 0,
+    total: activeAnnotations.value.length,
   };
 });
 
@@ -655,6 +686,82 @@ function handleDialogKeydown(event) {
   }
 }
 
+function showNextAnnotation() {
+  if (!activeAnnotations.value.length) {
+    return;
+  }
+  activeAnnotationIndex.value = (activeAnnotationIndex.value + 1) % activeAnnotations.value.length;
+}
+
+function showPreviousAnnotation() {
+  if (!activeAnnotations.value.length) {
+    return;
+  }
+  activeAnnotationIndex.value = (activeAnnotationIndex.value - 1 + activeAnnotations.value.length) % activeAnnotations.value.length;
+}
+
+async function deleteSelectedAnnotation() {
+  if (!selectedAnnotation.value || !selectedCsvFile.value) {
+    return;
+  }
+
+  if (!confirm('Are you sure you want to delete this annotation?')) {
+    return;
+  }
+
+  deletingAnnotation.value = true;
+
+  try {
+    const imagesBeforeDelete = [...visibleImages.value];
+    const currentIndex = getVisibleImageIndex();
+    const nextImageBeforeDelete = currentIndex >= 0 && imagesBeforeDelete.length
+      ? imagesBeforeDelete[(currentIndex + 1) % imagesBeforeDelete.length]
+      : null;
+    const nextImageKey = getImageKey(nextImageBeforeDelete);
+
+    const annotation = selectedAnnotation.value;
+    
+    if (!annotation.csvRowData) {
+      csvError.value = 'Could not find the corresponding CSV row for this annotation.';
+      return;
+    }
+
+    const result = await deleteAnnotation(selectedCsvFile.value, annotation.csvRowData);
+
+    if (result.success) {
+      csvInfo.value = `${result.message} Reloading CSV...`;
+      // Reload the CSV file
+      await loadSelectedCsvFile();
+
+      if (nextImageKey) {
+        const nextImage = visibleImages.value.find((image) => getImageKey(image) === nextImageKey);
+        if (nextImage) {
+          open(nextImage);
+        } else if (visibleImages.value.length) {
+          open(visibleImages.value[0]);
+        } else {
+          close();
+        }
+      } else if (visibleImages.value.length) {
+        open(visibleImages.value[0]);
+      } else {
+        close();
+      }
+      
+      // Reset annotation index
+      activeAnnotationIndex.value = 0;
+      
+      csvInfo.value = `Annotation deleted successfully!`;
+    } else {
+      csvError.value = result.error || 'Failed to delete annotation.';
+    }
+  } catch (error) {
+    csvError.value = error instanceof Error ? error.message : 'Failed to delete annotation.';
+  } finally {
+    deletingAnnotation.value = false;
+  }
+}
+
 function toggleBadAnnotation() {
   if (!activeImage.value) {
     return;
@@ -793,6 +900,7 @@ async function loadSelectedCsvFile() {
 function open(image) {
   activeImage.value = image;
   previewImageSize.value = { width: 0, height: 0 };
+  activeAnnotationIndex.value = 0;
 
   if (!dialogRef.value?.open) {
     dialogRef.value?.showModal();

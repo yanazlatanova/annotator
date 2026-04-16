@@ -16,3 +16,11 @@ export const getCsvFile = async (file) => {
   });
   return data;
 };
+
+export const deleteAnnotation = async (csvFile, rowData) => {
+  const { data } = await axios.post('/api/delete-annotation', {
+    csvFile,
+    rowData,
+  });
+  return data;
+};

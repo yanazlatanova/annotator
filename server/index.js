@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import Papa from 'papaparse';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +91,9 @@ async function collectCsvFiles(dir, baseDir, found = []) {
 const app = express();
 const port = Number(process.env.PORT ?? 3001);
 
+// Middleware
+app.use(express.json());
+
 app.get('/api/images', async (_req, res) => {
   try {
     const stats = await fs.stat(imageDir);
@@ -167,6 +171,76 @@ app.get('/api/csv', async (req, res) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to read CSV file.';
     res.status(500).json({ error: message, column: csvImageColumn });
+  }
+});
+
+app.post('/api/delete-annotation', async (req, res) => {
+  try {
+    const { csvFile, rowData } = req.body;
+
+    if (!csvFile || !rowData) {
+      res.status(400).json({ error: 'CSV file path and row data are required.' });
+      return;
+    }
+
+    const normalizedRequest = String(csvFile).replaceAll('\\', '/');
+    const csvPath = path.resolve(csvDir, normalizedRequest);
+    const relativePath = path.relative(csvDir, csvPath);
+
+    if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+      res.status(400).json({ error: 'Invalid CSV file path.' });
+      return;
+    }
+
+    const stats = await fs.stat(csvPath);
+    if (!stats.isFile()) {
+      res.status(400).json({ error: `CSV file is not found: ${csvPath}` });
+      return;
+    }
+
+    // Read the CSV file
+    const csvContent = await fs.readFile(csvPath, 'utf8');
+    
+    // Parse the CSV
+    const parsed = Papa.parse(csvContent, {
+      header: true,
+      skipEmptyLines: true,
+    });
+
+    if (!Array.isArray(parsed.data) || !Array.isArray(parsed.meta?.fields)) {
+      res.status(400).json({ error: 'Failed to parse CSV file.' });
+      return;
+    }
+
+    // Filter out the row that matches rowData
+    const headers = parsed.meta.fields;
+    const filteredRows = parsed.data.filter((row) => {
+      // Check if all fields match
+      for (const header of headers) {
+        if (String(row[header] ?? '') !== String(rowData[header] ?? '')) {
+          return true; // Keep this row
+        }
+      }
+      return false; // Remove this row
+    });
+
+    // Convert back to CSV
+    const output = Papa.unparse({
+      fields: headers,
+      data: filteredRows,
+    });
+
+    // Write back to file
+    await fs.writeFile(csvPath, output, 'utf8');
+
+    res.json({
+      success: true,
+      message: 'Annotation deleted successfully.',
+      removedCount: parsed.data.length - filteredRows.length,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to delete annotation.';
+    res.status(500).json({ error: message });
   }
 });
 
