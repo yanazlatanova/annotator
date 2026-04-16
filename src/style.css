@@ -182,6 +182,10 @@ h1 {
   align-items: end;
 }
 
+.cropped-grid {
+  grid-template-columns: 1fr;
+}
+
 .crop-actions {
   display: flex;
   gap: 10px;

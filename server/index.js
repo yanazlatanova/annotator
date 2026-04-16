@@ -412,6 +412,10 @@ async function collectImages(dir, baseDir, found = []) {
   return found;
 }
 
+function toRelativeRootPath(absolutePath) {
+  return path.relative(rootDir, absolutePath).split(path.sep).join('/');
+}
+
 async function collectCsvFiles(dir, baseDir, found = []) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
 
@@ -447,25 +451,70 @@ const port = Number(process.env.PORT ?? 3001);
 // Middleware
 app.use(express.json());
 
-app.get('/api/images', async (_req, res) => {
+app.get('/api/images', async (req, res) => {
   try {
-    const stats = await fs.stat(imageDir);
+    const requestedDir = String(req.query.dir ?? '').trim();
+    const requestedImageDir = requestedDir
+      ? resolvePathWithinBase(requestedDir, rootDir)
+      : imageDir;
+
+    const stats = await fs.stat(requestedImageDir);
     if (!stats.isDirectory()) {
-      res.status(400).json({ error: `Configured IMAGE_DIR is not a directory: ${imageDir}` });
+      res.status(400).json({ error: `Configured IMAGE_DIR is not a directory: ${requestedImageDir}` });
       return;
     }
 
-    const images = await collectImages(imageDir, imageDir);
+    const images = await collectImages(requestedImageDir, requestedImageDir);
+
+    if (requestedDir) {
+      const rootRelativeDir = toRelativeRootPath(requestedImageDir) || '.';
+      for (const image of images) {
+        image.url = `/api/image-file?dir=${encodeURIComponent(rootRelativeDir)}&path=${encodeURIComponent(image.relativePath)}`;
+      }
+    }
+
     images.sort((a, b) => a.relativePath.localeCompare(b.relativePath, undefined, { numeric: true }));
 
     res.json({
-      folder: imageDir,
+      folder: requestedImageDir,
       count: images.length,
       images,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to read image folder.';
     res.status(500).json({ error: message, folder: imageDir });
+  }
+});
+
+app.get('/api/image-file', async (req, res) => {
+  try {
+    const dir = String(req.query.dir ?? '').trim();
+    const filePath = String(req.query.path ?? '').trim();
+
+    if (!dir || !filePath) {
+      res.status(400).json({ error: 'Both dir and path are required.' });
+      return;
+    }
+
+    const resolvedDir = resolvePathWithinBase(dir, rootDir);
+    const resolvedFile = resolvePathWithinBase(filePath, resolvedDir);
+    const stats = await fs.stat(resolvedFile);
+
+    if (!stats.isFile()) {
+      res.status(404).json({ error: 'Image file not found.' });
+      return;
+    }
+
+    const extension = path.extname(resolvedFile).toLowerCase();
+    if (!imageExtensions.has(extension)) {
+      res.status(400).json({ error: 'Unsupported image extension.' });
+      return;
+    }
+
+    res.sendFile(resolvedFile);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to read image file.';
+    res.status(500).json({ error: message });
   }
 });
 

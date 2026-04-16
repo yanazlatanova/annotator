@@ -68,6 +68,13 @@
       >
         Crop annotations to files
       </button>
+      <button
+        class="workspace-tab"
+        :class="{ active: activePage === 'cropped' }"
+        @click="activePage = 'cropped'"
+      >
+        View cropped images
+      </button>
     </section>
 
     <section class="tabs" v-if="activePage === 'browser' && !loading && images.length">
@@ -198,6 +205,45 @@
       </div>
     </section>
 
+    <section class="crop-panel" v-if="activePage === 'cropped'">
+      <div class="crop-panel-header">
+        <div>
+          <p class="eyebrow">Cropped gallery</p>
+          <h2>Review cropped images by label</h2>
+          <p class="panel-copy">
+            Enter the cropped folder path, then browse separate tabs for tick and insect annotations using the active CSV.
+          </p>
+        </div>
+      </div>
+
+      <div class="crop-grid cropped-grid">
+        <label class="search-box">
+          <span>Cropped images folder</span>
+          <input v-model.trim="croppedFolderPath" type="text" placeholder="data/cropped" />
+        </label>
+      </div>
+
+      <div class="crop-actions">
+        <button class="secondary" @click="loadCroppedImages" :disabled="croppedLoading || !croppedFolderPath">
+          {{ croppedLoading ? 'Loading…' : 'Load cropped images' }}
+        </button>
+      </div>
+
+      <p v-if="croppedError" class="notice error crop-notice">{{ croppedError }}</p>
+      <p v-else class="notice crop-notice">
+        Showing {{ croppedVisibleImages.length }} / {{ croppedImages.length }} image{{ croppedImages.length === 1 ? '' : 's' }} from {{ croppedFolderPath }}.
+      </p>
+
+      <section class="tabs" v-if="croppedImages.length">
+        <button class="tab" :class="{ active: croppedTab === 'tick' }" @click="croppedTab = 'tick'">
+          Tick <span>({{ croppedTickImages.length }})</span>
+        </button>
+        <button class="tab" :class="{ active: croppedTab === 'insect' }" @click="croppedTab = 'insect'">
+          Insect <span>({{ croppedInsectImages.length }})</span>
+        </button>
+      </section>
+    </section>
+
     <section v-if="activePage === 'browser' && error" class="notice error">
       {{ error }}
     </section>
@@ -226,6 +272,24 @@
           <span class="meta">
             {{ annotationCountForImage(image) ? `${annotationCountForImage(image)} BOX${annotationCountForImage(image) === 1 ? '' : 'ES'}` : image.extension.toUpperCase() }}
           </span>
+        </div>
+      </button>
+    </section>
+
+    <section v-else-if="activePage === 'cropped'" class="gallery">
+      <p v-if="!croppedVisibleImages.length" class="notice empty-state">
+        No cropped images were matched for the {{ croppedTab }} tab.
+      </p>
+      <button
+        v-for="image in croppedVisibleImages"
+        :key="`cropped-${image.relativePath ?? image.name}`"
+        class="card"
+        @click="open(image)"
+      >
+        <img :src="image.url" :alt="image.name" loading="lazy" />
+        <div class="caption">
+          <span class="filename">{{ image.name }}</span>
+          <span class="meta">{{ croppedTab.toUpperCase() }}</span>
         </div>
       </button>
     </section>
@@ -382,7 +446,7 @@ import Papa from 'papaparse';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useImagesStore } from './stores/images';
-import { getCsvFile, getCsvFiles, deleteAnnotation, saveAnnotation, startCropJob as apiStartCropJob, getCropJob } from './services/imagesApi';
+import { getImages, getCsvFile, getCsvFiles, deleteAnnotation, saveAnnotation, startCropJob as apiStartCropJob, getCropJob } from './services/imagesApi';
 
 const imagesStore = useImagesStore();
 const { folderLabel, images, loading, error } = storeToRefs(imagesStore);
@@ -400,6 +464,11 @@ const cropSourceDir = ref(folderLabel.value);
 const cropCsvFile = ref('');
 const cropDestinationDir = ref('data/cropped');
 const cropImageColumn = ref('image_name');
+const croppedFolderPath = ref('data/cropped');
+const croppedImages = ref([]);
+const croppedLoading = ref(false);
+const croppedError = ref('');
+const croppedTab = ref('tick');
 const cropJobId = ref('');
 const cropJobStatus = ref('idle');
 const cropStatusMessage = ref('');
@@ -511,7 +580,7 @@ const activeAnnotations = computed(() => {
     return [];
   }
 
-  return annotationsByImage.value.get(activeImage.value.name) ?? [];
+  return resolveAnnotationsForImage(activeImage.value);
 });
 
 const annotatedImagesCount = computed(() => {
@@ -564,6 +633,10 @@ const visibleImages = computed(() => {
   return matchedImages.value;
 });
 
+const activeGalleryImages = computed(() => {
+  return activePage.value === 'cropped' ? croppedVisibleImages.value : visibleImages.value;
+});
+
 const activeImageKey = computed(() => getImageKey(activeImage.value));
 
 const isActiveImageBad = computed(() => (activeImage.value ? isImageBad(activeImage.value) : false));
@@ -572,7 +645,7 @@ const currentImagePosition = computed(() => {
   const index = getVisibleImageIndex();
   return {
     current: index >= 0 ? index + 1 : 0,
-    total: visibleImages.value.length,
+    total: activeGalleryImages.value.length,
   };
 });
 
@@ -590,7 +663,7 @@ const annotationPosition = computed(() => {
   };
 });
 
-const canEditAnnotations = computed(() => activeTab.value === 'bad' || isActiveImageBad.value);
+const canEditAnnotations = computed(() => activePage.value === 'browser' && (activeTab.value === 'bad' || isActiveImageBad.value));
 
 const annotationDraftStyle = computed(() => {
   return annotationStyle(
@@ -648,6 +721,71 @@ const cropStatusMessageText = computed(() => {
   }
 
   return cropStatusMessage.value || 'Ready to crop the selected CSV rows.';
+});
+
+const croppedLabelMap = computed(() => {
+  const imageHeader = annotationHeaders.value.image;
+  const labelHeader = annotationHeaders.value.label;
+  if (!imageHeader || !labelHeader) {
+    return new Map();
+  }
+
+  const map = new Map();
+
+  for (const row of csvRows.value) {
+    const label = String(row?.[labelHeader] ?? '').trim().toLowerCase();
+    if (!label) {
+      continue;
+    }
+
+    const matchesTick = label.includes('tick');
+    const matchesInsect = label.includes('insect');
+    if (!matchesTick && !matchesInsect) {
+      continue;
+    }
+
+    for (const token of getImageTokensFromValue(row?.[imageHeader])) {
+      if (!map.has(token)) {
+        map.set(token, { tick: false, insect: false });
+      }
+
+      const next = map.get(token);
+      if (matchesTick) {
+        next.tick = true;
+      }
+      if (matchesInsect) {
+        next.insect = true;
+      }
+    }
+  }
+
+  return map;
+});
+
+const croppedTickImages = computed(() => {
+  return croppedImages.value.filter((image) => {
+    for (const token of getImageTokens(image)) {
+      if (croppedLabelMap.value.get(token)?.tick) {
+        return true;
+      }
+    }
+    return false;
+  });
+});
+
+const croppedInsectImages = computed(() => {
+  return croppedImages.value.filter((image) => {
+    for (const token of getImageTokens(image)) {
+      if (croppedLabelMap.value.get(token)?.insect) {
+        return true;
+      }
+    }
+    return false;
+  });
+});
+
+const croppedVisibleImages = computed(() => {
+  return croppedTab.value === 'insect' ? croppedInsectImages.value : croppedTickImages.value;
 });
 
 const reload = () => imagesStore.reload();
@@ -743,6 +881,29 @@ async function startCropJob() {
   } catch (error) {
     cropError.value = error instanceof Error ? error.message : 'Failed to start crop job.';
     cropJobStatus.value = 'failed';
+  }
+}
+
+async function loadCroppedImages() {
+  croppedError.value = '';
+  const folderPath = croppedFolderPath.value.trim();
+
+  if (!folderPath) {
+    croppedImages.value = [];
+    croppedError.value = 'Enter a folder path to load cropped images.';
+    return;
+  }
+
+  croppedLoading.value = true;
+
+  try {
+    const data = await getImages(folderPath);
+    croppedImages.value = Array.isArray(data.images) ? data.images : [];
+  } catch (error) {
+    croppedImages.value = [];
+    croppedError.value = error instanceof Error ? error.message : 'Failed to load cropped images.';
+  } finally {
+    croppedLoading.value = false;
   }
 }
 
@@ -918,7 +1079,7 @@ function isImageBad(image) {
 }
 
 function annotationCountForImage(image) {
-  return annotationsByImage.value.get(image.name)?.length ?? 0;
+  return annotationsByImage.value.get(image.name)?.length ?? resolveAnnotationsForImage(image).length;
 }
 
 function annotationStyle(annotation, index, accent = '') {
@@ -1217,29 +1378,29 @@ function getVisibleImageIndex() {
     return -1;
   }
 
-  return visibleImages.value.findIndex((image) => getImageKey(image) === activeImageKey.value);
+  return activeGalleryImages.value.findIndex((image) => getImageKey(image) === activeImageKey.value);
 }
 
 function showNextImage() {
-  if (!visibleImages.value.length) {
+  if (!activeGalleryImages.value.length) {
     return;
   }
 
   const currentIndex = getVisibleImageIndex();
-  const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % visibleImages.value.length;
-  open(visibleImages.value[nextIndex]);
+  const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % activeGalleryImages.value.length;
+  open(activeGalleryImages.value[nextIndex]);
 }
 
 function showPreviousImage() {
-  if (!visibleImages.value.length) {
+  if (!activeGalleryImages.value.length) {
     return;
   }
 
   const currentIndex = getVisibleImageIndex();
   const previousIndex = currentIndex < 0
-    ? visibleImages.value.length - 1
-    : (currentIndex - 1 + visibleImages.value.length) % visibleImages.value.length;
-  open(visibleImages.value[previousIndex]);
+    ? activeGalleryImages.value.length - 1
+    : (currentIndex - 1 + activeGalleryImages.value.length) % activeGalleryImages.value.length;
+  open(activeGalleryImages.value[previousIndex]);
 }
 
 function handleDialogKeydown(event) {
@@ -1501,6 +1662,7 @@ function close() {
 onMounted(() => {
   imagesStore.reload();
   loadCsvFiles();
+  loadCroppedImages();
 });
 
 onBeforeUnmount(() => {

@@ -1,7 +1,8 @@
 import axios from 'axios';
 
-export const getImages = async () => {
-  const { data } = await axios.get('/api/images');
+export const getImages = async (dir = '') => {
+  const params = dir ? { dir } : undefined;
+  const { data } = await axios.get('/api/images', { params });
   return data;
 };
 
