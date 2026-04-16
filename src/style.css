@@ -408,10 +408,77 @@ h1 {
   margin-top: 4px;
 }
 
+.annotation-editor {
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 10px;
+  background: rgba(17, 24, 39, 0.42);
+  padding: 10px;
+  display: grid;
+  gap: 10px;
+}
+
+.editor-actions,
+.editor-footer {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(82px, 1fr));
+  gap: 8px;
+}
+
+.editor-grid label {
+  display: grid;
+  gap: 4px;
+}
+
+.editor-grid label span {
+  font-size: 0.72rem;
+  color: #8b949e;
+}
+
+.editor-grid input {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 20, 28, 0.84);
+  color: #e6edf3;
+  padding: 8px;
+}
+
 .bbox-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
+}
+
+.bbox-draft {
+  border-style: dashed;
+  border-width: 3px;
+}
+
+.draw-layer {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.draw-hint {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 0.72rem;
+  letter-spacing: 0.01em;
+  color: #dbeafe;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(96, 165, 250, 0.35);
 }
 
 .bbox-box {
@@ -573,6 +640,10 @@ h1 {
 
   .preview-actions {
     justify-content: stretch;
+  }
+
+  .editor-grid {
+    grid-template-columns: repeat(2, minmax(100px, 1fr));
   }
 
   .preview-nav {

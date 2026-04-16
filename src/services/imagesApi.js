@@ -24,3 +24,8 @@ export const deleteAnnotation = async (csvFile, rowData) => {
   });
   return data;
 };
+
+export const saveAnnotation = async (payload) => {
+  const { data } = await axios.post('/api/save-annotation', payload);
+  return data;
+};

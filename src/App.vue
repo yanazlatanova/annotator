@@ -145,7 +145,7 @@
         ‹
       </button>
       <div class="preview-content">
-        <div v-if="activeImage" class="preview-stage">
+        <div v-if="activeImage" ref="previewStageRef" class="preview-stage">
           <img
             :src="activeImage.url"
             :alt="activeImage.name"
@@ -166,6 +166,24 @@
               </span>
             </div>
           </div>
+          <div v-if="annotationEditorOpen" class="bbox-layer">
+            <div class="bbox-box bbox-draft" :style="annotationDraftStyle">
+              <span class="bbox-label">
+                {{ annotationDraft.labelName || (annotationEditorMode === 'create' ? 'new' : 'editing') }}
+              </span>
+            </div>
+          </div>
+          <div
+            v-if="annotationEditorOpen"
+            class="draw-layer"
+            @pointerdown="startDraw"
+            @pointermove="moveDraw"
+            @pointerup="endDraw"
+            @pointercancel="endDraw"
+            @pointerleave="endDraw"
+          >
+            <span class="draw-hint">Drag to draw or adjust the box</span>
+          </div>
         </div>
         <div class="preview-meta" v-if="activeImage">
           <div>
@@ -182,6 +200,46 @@
           <div v-if="selectedAnnotation" class="annotation-info">
             <p><strong>{{ selectedAnnotation.labelName || 'Annotation' }}</strong></p>
             <p class="small">X: {{ selectedAnnotation.x }}, Y: {{ selectedAnnotation.y }}, W: {{ selectedAnnotation.width }}, H: {{ selectedAnnotation.height }}</p>
+          </div>
+          <div v-if="canEditAnnotations" class="annotation-editor">
+            <div class="editor-actions">
+              <button class="secondary small" type="button" @click="beginEditAnnotation" :disabled="!selectedAnnotation || annotationEditorOpen">
+                Edit selected
+              </button>
+              <button class="secondary small" type="button" @click="beginCreateAnnotation" :disabled="annotationEditorOpen">
+                Draw new
+              </button>
+            </div>
+            <div v-if="annotationEditorOpen" class="editor-grid">
+              <label>
+                <span>Label</span>
+                <input v-model="annotationDraft.labelName" type="text" placeholder="label" />
+              </label>
+              <label>
+                <span>X</span>
+                <input v-model.number="annotationDraft.x" type="number" step="0.1" min="0" />
+              </label>
+              <label>
+                <span>Y</span>
+                <input v-model.number="annotationDraft.y" type="number" step="0.1" min="0" />
+              </label>
+              <label>
+                <span>W</span>
+                <input v-model.number="annotationDraft.width" type="number" step="0.1" min="0" />
+              </label>
+              <label>
+                <span>H</span>
+                <input v-model.number="annotationDraft.height" type="number" step="0.1" min="0" />
+              </label>
+            </div>
+            <div v-if="annotationEditorOpen" class="editor-footer">
+              <button class="secondary" type="button" @click="saveDraftAnnotation" :disabled="savingAnnotation || !selectedCsvFile">
+                {{ savingAnnotation ? 'Saving…' : 'Save annotation' }}
+              </button>
+              <button class="secondary" type="button" @click="cancelAnnotationEditor" :disabled="savingAnnotation">
+                Cancel
+              </button>
+            </div>
           </div>
           <div class="preview-actions">
             <button class="secondary danger" @click="deleteSelectedAnnotation" :disabled="!activeAnnotations.length || deletingAnnotation">
@@ -234,7 +292,7 @@ import Papa from 'papaparse';
 import { computed, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useImagesStore } from './stores/images';
-import { getCsvFile, getCsvFiles, deleteAnnotation } from './services/imagesApi';
+import { getCsvFile, getCsvFiles, deleteAnnotation, saveAnnotation } from './services/imagesApi';
 
 const imagesStore = useImagesStore();
 const { folderLabel, images, loading, error } = storeToRefs(imagesStore);
@@ -257,6 +315,17 @@ const selectedImageNames = ref(new Set());
 const previewImageSize = ref({ width: 0, height: 0 });
 const activeAnnotationIndex = ref(0);
 const deletingAnnotation = ref(false);
+const savingAnnotation = ref(false);
+const previewStageRef = ref(null);
+const annotationEditorOpen = ref(false);
+const annotationEditorMode = ref('update');
+const annotationDraft = ref(createAnnotationDraft());
+const annotationEditTargetRow = ref(null);
+const drawingState = ref({
+  active: false,
+  startX: 0,
+  startY: 0,
+});
 
 const selectedCount = computed(() => selectedImageNames.value.size);
 
@@ -415,7 +484,52 @@ const annotationPosition = computed(() => {
   };
 });
 
+const canEditAnnotations = computed(() => activeTab.value === 'bad' || isActiveImageBad.value);
+
+const annotationDraftStyle = computed(() => {
+  return annotationStyle(
+    {
+      ...annotationDraft.value,
+      imageWidth: previewImageSize.value.width,
+      imageHeight: previewImageSize.value.height,
+    },
+    0,
+    '#f97316',
+  );
+});
+
 const reload = () => imagesStore.reload();
+
+function createAnnotationDraft(source = {}) {
+  return {
+    labelName: String(source.labelName ?? '').trim(),
+    x: Number(source.x ?? 0),
+    y: Number(source.y ?? 0),
+    width: Number(source.width ?? 0),
+    height: Number(source.height ?? 0),
+  };
+}
+
+function asFiniteNumber(value, fallback = 0) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function clamp(value, min, max) {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+
+  if (value < min) {
+    return min;
+  }
+
+  if (value > max) {
+    return max;
+  }
+
+  return value;
+}
 
 function normalizeToken(value) {
   return String(value ?? '').trim().toLowerCase();
@@ -561,7 +675,7 @@ function annotationCountForImage(image) {
   return annotationsByImage.value.get(image.name)?.length ?? 0;
 }
 
-function annotationStyle(annotation, index) {
+function annotationStyle(annotation, index, accent = '') {
   const width = annotation.imageWidth || previewImageSize.value.width || 1;
   const height = annotation.imageHeight || previewImageSize.value.height || 1;
   const palette = ['#60a5fa', '#f59e0b', '#22c55e', '#f43f5e', '#a78bfa', '#14b8a6'];
@@ -571,7 +685,7 @@ function annotationStyle(annotation, index) {
     top: `${(annotation.y / height) * 100}%`,
     width: `${(annotation.width / width) * 100}%`,
     height: `${(annotation.height / height) * 100}%`,
-    '--bbox-accent': palette[index % palette.length],
+    '--bbox-accent': accent || palette[index % palette.length],
   };
 }
 
@@ -580,6 +694,212 @@ function onPreviewImageLoad(event) {
     width: event.target.naturalWidth || 0,
     height: event.target.naturalHeight || 0,
   };
+}
+
+function beginEditAnnotation() {
+  if (!selectedAnnotation.value) {
+    return;
+  }
+
+  annotationEditorMode.value = 'update';
+  annotationDraft.value = createAnnotationDraft(selectedAnnotation.value);
+  annotationEditTargetRow.value = selectedAnnotation.value.csvRowData ?? null;
+  annotationEditorOpen.value = true;
+  csvError.value = '';
+}
+
+function beginCreateAnnotation() {
+  const imageWidth = previewImageSize.value.width || 0;
+  const imageHeight = previewImageSize.value.height || 0;
+  const defaultWidth = imageWidth ? Math.max(10, Math.round(imageWidth * 0.15)) : 50;
+  const defaultHeight = imageHeight ? Math.max(10, Math.round(imageHeight * 0.15)) : 50;
+
+  annotationEditorMode.value = 'create';
+  annotationDraft.value = createAnnotationDraft({
+    labelName: selectedAnnotation.value?.labelName ?? '',
+    x: imageWidth ? Math.round(imageWidth * 0.4) : 0,
+    y: imageHeight ? Math.round(imageHeight * 0.4) : 0,
+    width: defaultWidth,
+    height: defaultHeight,
+  });
+  annotationEditTargetRow.value = null;
+  annotationEditorOpen.value = true;
+  csvError.value = '';
+}
+
+function cancelAnnotationEditor() {
+  annotationEditorOpen.value = false;
+  annotationEditorMode.value = 'update';
+  annotationEditTargetRow.value = null;
+  drawingState.value.active = false;
+}
+
+function getPointInImage(event) {
+  const stage = previewStageRef.value;
+  if (!stage) {
+    return null;
+  }
+
+  const rect = stage.getBoundingClientRect();
+  if (!rect.width || !rect.height) {
+    return null;
+  }
+
+  const x = clamp(event.clientX - rect.left, 0, rect.width);
+  const y = clamp(event.clientY - rect.top, 0, rect.height);
+  const imageWidth = previewImageSize.value.width || rect.width;
+  const imageHeight = previewImageSize.value.height || rect.height;
+
+  return {
+    x: (x / rect.width) * imageWidth,
+    y: (y / rect.height) * imageHeight,
+  };
+}
+
+function updateDraftFromPoints(start, end) {
+  const imageWidth = previewImageSize.value.width || 0;
+  const imageHeight = previewImageSize.value.height || 0;
+  const left = Math.min(start.x, end.x);
+  const top = Math.min(start.y, end.y);
+  const right = Math.max(start.x, end.x);
+  const bottom = Math.max(start.y, end.y);
+
+  annotationDraft.value = {
+    ...annotationDraft.value,
+    x: clamp(Math.round(left), 0, imageWidth || Number.MAX_SAFE_INTEGER),
+    y: clamp(Math.round(top), 0, imageHeight || Number.MAX_SAFE_INTEGER),
+    width: Math.max(1, Math.round(right - left)),
+    height: Math.max(1, Math.round(bottom - top)),
+  };
+}
+
+function startDraw(event) {
+  if (!annotationEditorOpen.value) {
+    return;
+  }
+
+  const point = getPointInImage(event);
+  if (!point) {
+    return;
+  }
+
+  drawingState.value = {
+    active: true,
+    startX: point.x,
+    startY: point.y,
+  };
+
+  updateDraftFromPoints(point, point);
+}
+
+function moveDraw(event) {
+  if (!drawingState.value.active || !annotationEditorOpen.value) {
+    return;
+  }
+
+  const point = getPointInImage(event);
+  if (!point) {
+    return;
+  }
+
+  updateDraftFromPoints(
+    { x: drawingState.value.startX, y: drawingState.value.startY },
+    point,
+  );
+}
+
+function endDraw(event) {
+  if (!drawingState.value.active) {
+    return;
+  }
+
+  const point = getPointInImage(event);
+  if (point) {
+    updateDraftFromPoints(
+      { x: drawingState.value.startX, y: drawingState.value.startY },
+      point,
+    );
+  }
+
+  drawingState.value.active = false;
+}
+
+function rowsMatch(left, right) {
+  if (!left || !right) {
+    return false;
+  }
+
+  const keys = csvHeaders.value.length ? csvHeaders.value : Object.keys({ ...left, ...right });
+  for (const key of keys) {
+    if (String(left[key] ?? '') !== String(right[key] ?? '')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function saveDraftAnnotation() {
+  if (!activeImage.value || !selectedCsvFile.value) {
+    csvError.value = 'Select a CSV file before saving an annotation.';
+    return;
+  }
+
+  const x = asFiniteNumber(annotationDraft.value.x, 0);
+  const y = asFiniteNumber(annotationDraft.value.y, 0);
+  const width = asFiniteNumber(annotationDraft.value.width, 0);
+  const height = asFiniteNumber(annotationDraft.value.height, 0);
+
+  if (width <= 0 || height <= 0) {
+    csvError.value = 'Width and height must be greater than 0.';
+    return;
+  }
+
+  if (annotationEditorMode.value === 'update' && !annotationEditTargetRow.value) {
+    csvError.value = 'Could not find the original annotation row to update.';
+    return;
+  }
+
+  savingAnnotation.value = true;
+  csvError.value = '';
+
+  try {
+    const result = await saveAnnotation({
+      csvFile: selectedCsvFile.value,
+      mode: annotationEditorMode.value,
+      targetRowData: annotationEditorMode.value === 'update' ? annotationEditTargetRow.value : null,
+      annotation: {
+        labelName: String(annotationDraft.value.labelName ?? '').trim(),
+        x: Math.round(x),
+        y: Math.round(y),
+        width: Math.round(width),
+        height: Math.round(height),
+      },
+      imageName: activeImage.value.name,
+      imageRelativePath: activeImage.value.relativePath ?? activeImage.value.name,
+      imageWidth: previewImageSize.value.width || 0,
+      imageHeight: previewImageSize.value.height || 0,
+      preferredHeaders: annotationHeaders.value,
+      imageColumn: resolveHeaderName(),
+    });
+
+    await loadSelectedCsvFile();
+
+    if (result?.rowData) {
+      const newIndex = activeAnnotations.value.findIndex((item) => rowsMatch(item.csvRowData, result.rowData));
+      if (newIndex >= 0) {
+        activeAnnotationIndex.value = newIndex;
+      }
+    }
+
+    annotationEditorOpen.value = false;
+    annotationEditTargetRow.value = null;
+    csvInfo.value = result?.message || 'Annotation saved successfully.';
+  } catch (error) {
+    csvError.value = error instanceof Error ? error.message : 'Failed to save annotation.';
+  } finally {
+    savingAnnotation.value = false;
+  }
 }
 
 function applyCsvSelection() {
@@ -901,6 +1221,10 @@ function open(image) {
   activeImage.value = image;
   previewImageSize.value = { width: 0, height: 0 };
   activeAnnotationIndex.value = 0;
+  annotationEditorOpen.value = false;
+  annotationEditorMode.value = 'update';
+  annotationEditTargetRow.value = null;
+  drawingState.value.active = false;
 
   if (!dialogRef.value?.open) {
     dialogRef.value?.showModal();
@@ -918,6 +1242,10 @@ function closeCsvViewer() {
 function close() {
   activeImage.value = null;
   previewImageSize.value = { width: 0, height: 0 };
+  annotationEditorOpen.value = false;
+  annotationEditorMode.value = 'update';
+  annotationEditTargetRow.value = null;
+  drawingState.value.active = false;
 
   if (dialogRef.value?.open) {
     dialogRef.value?.close();
@@ -932,6 +1260,20 @@ onMounted(() => {
 watch(images, () => {
   if (csvRows.value.length && csvColumnName.value) {
     applyCsvSelection();
+  }
+});
+
+watch(activeAnnotations, (next) => {
+  if (!next.length) {
+    activeAnnotationIndex.value = 0;
+    if (annotationEditorMode.value === 'update') {
+      annotationEditorOpen.value = false;
+    }
+    return;
+  }
+
+  if (activeAnnotationIndex.value >= next.length) {
+    activeAnnotationIndex.value = next.length - 1;
   }
 });
 

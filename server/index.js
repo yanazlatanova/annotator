@@ -244,6 +244,183 @@ app.post('/api/delete-annotation', async (req, res) => {
   }
 });
 
+app.post('/api/save-annotation', async (req, res) => {
+  try {
+    const {
+      csvFile,
+      mode,
+      targetRowData,
+      annotation,
+      imageName,
+      imageRelativePath,
+      imageWidth,
+      imageHeight,
+      preferredHeaders,
+      imageColumn,
+    } = req.body ?? {};
+
+    if (!csvFile || !annotation || !imageName) {
+      res.status(400).json({ error: 'CSV file, image name, and annotation payload are required.' });
+      return;
+    }
+
+    const normalizedRequest = String(csvFile).replaceAll('\\', '/');
+    const csvPath = path.resolve(csvDir, normalizedRequest);
+    const relativePath = path.relative(csvDir, csvPath);
+
+    if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+      res.status(400).json({ error: 'Invalid CSV file path.' });
+      return;
+    }
+
+    const stats = await fs.stat(csvPath);
+    if (!stats.isFile()) {
+      res.status(400).json({ error: `CSV file is not found: ${csvPath}` });
+      return;
+    }
+
+    const csvContent = await fs.readFile(csvPath, 'utf8');
+    const parsed = Papa.parse(csvContent, {
+      header: true,
+      skipEmptyLines: true,
+    });
+
+    if (!Array.isArray(parsed.data) || !Array.isArray(parsed.meta?.fields) || !parsed.meta.fields.length) {
+      res.status(400).json({ error: 'Failed to parse CSV file.' });
+      return;
+    }
+
+    const headers = [...parsed.meta.fields];
+    const normalizedHeaders = new Map(headers.map((header) => [String(header).trim().toLowerCase(), header]));
+
+    const pickHeader = (candidates, fallback = '') => {
+      for (const candidate of candidates ?? []) {
+        const key = String(candidate ?? '').trim().toLowerCase();
+        if (key && normalizedHeaders.has(key)) {
+          return normalizedHeaders.get(key);
+        }
+      }
+
+      if (fallback) {
+        const fallbackKey = String(fallback).trim().toLowerCase();
+        if (fallbackKey && normalizedHeaders.has(fallbackKey)) {
+          return normalizedHeaders.get(fallbackKey);
+        }
+      }
+
+      return '';
+    };
+
+    const resolvedImageHeader = pickHeader(
+      [imageColumn, preferredHeaders?.image, 'image_name', 'image', 'filename', 'file_name', 'name'],
+      csvImageColumn,
+    );
+    const resolvedLabelHeader = pickHeader([preferredHeaders?.label, 'label_name', 'label', 'class', 'category']);
+    const resolvedXHeader = pickHeader([preferredHeaders?.x, 'bbox_x', 'x', 'xmin', 'left']);
+    const resolvedYHeader = pickHeader([preferredHeaders?.y, 'bbox_y', 'y', 'ymin', 'top']);
+    const resolvedWidthHeader = pickHeader([preferredHeaders?.width, 'bbox_width', 'width', 'w']);
+    const resolvedHeightHeader = pickHeader([preferredHeaders?.height, 'bbox_height', 'height', 'h']);
+    const resolvedImageWidthHeader = pickHeader([preferredHeaders?.imageWidth, 'image_width', 'img_width', 'source_width']);
+    const resolvedImageHeightHeader = pickHeader([preferredHeaders?.imageHeight, 'image_height', 'img_height', 'source_height']);
+
+    if (!resolvedImageHeader || !resolvedXHeader || !resolvedYHeader || !resolvedWidthHeader || !resolvedHeightHeader) {
+      res.status(400).json({
+        error: 'The selected CSV does not contain required annotation headers (image, x, y, width, height).',
+      });
+      return;
+    }
+
+    const toNumber = (value) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : null;
+    };
+
+    const nextX = toNumber(annotation.x);
+    const nextY = toNumber(annotation.y);
+    const nextWidth = toNumber(annotation.width);
+    const nextHeight = toNumber(annotation.height);
+
+    if ([nextX, nextY, nextWidth, nextHeight].some((value) => value === null)) {
+      res.status(400).json({ error: 'Annotation coordinates must be valid numbers.' });
+      return;
+    }
+
+    if (nextWidth <= 0 || nextHeight <= 0) {
+      res.status(400).json({ error: 'Annotation width and height must be greater than 0.' });
+      return;
+    }
+
+    const buildMatcher = (candidateRow) => {
+      const headersToMatch = headers;
+      return (row) => {
+        for (const header of headersToMatch) {
+          if (String(row?.[header] ?? '') !== String(candidateRow?.[header] ?? '')) {
+            return false;
+          }
+        }
+        return true;
+      };
+    };
+
+    const rows = parsed.data.map((row) => ({ ...row }));
+    let targetIndex = -1;
+
+    if (mode === 'update' && targetRowData) {
+      const matcher = buildMatcher(targetRowData);
+      targetIndex = rows.findIndex((row) => matcher(row));
+      if (targetIndex < 0) {
+        res.status(404).json({ error: 'The original annotation row could not be found in the CSV file.' });
+        return;
+      }
+    }
+
+    const destinationRow = targetIndex >= 0 ? { ...rows[targetIndex] } : Object.fromEntries(headers.map((header) => [header, '']));
+
+    destinationRow[resolvedImageHeader] = String(imageRelativePath || imageName);
+    destinationRow[resolvedXHeader] = String(nextX);
+    destinationRow[resolvedYHeader] = String(nextY);
+    destinationRow[resolvedWidthHeader] = String(nextWidth);
+    destinationRow[resolvedHeightHeader] = String(nextHeight);
+
+    if (resolvedLabelHeader) {
+      destinationRow[resolvedLabelHeader] = String(annotation.labelName ?? '').trim();
+    }
+
+    if (resolvedImageWidthHeader && Number.isFinite(Number(imageWidth)) && Number(imageWidth) > 0) {
+      destinationRow[resolvedImageWidthHeader] = String(Number(imageWidth));
+    }
+
+    if (resolvedImageHeightHeader && Number.isFinite(Number(imageHeight)) && Number(imageHeight) > 0) {
+      destinationRow[resolvedImageHeightHeader] = String(Number(imageHeight));
+    }
+
+    if (targetIndex >= 0) {
+      rows[targetIndex] = destinationRow;
+    } else {
+      rows.push(destinationRow);
+      targetIndex = rows.length - 1;
+    }
+
+    const output = Papa.unparse({
+      fields: headers,
+      data: rows,
+    });
+
+    await fs.writeFile(csvPath, output, 'utf8');
+
+    res.json({
+      success: true,
+      mode: targetRowData ? 'update' : 'create',
+      rowIndex: targetIndex,
+      rowData: destinationRow,
+      message: targetRowData ? 'Annotation updated successfully.' : 'Annotation created successfully.',
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to save annotation.';
+    res.status(500).json({ error: message });
+  }
+});
+
 app.use('/images', express.static(imageDir));
 
 app.listen(port, () => {
