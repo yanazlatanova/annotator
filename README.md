@@ -7,6 +7,13 @@ Small Vue 3 app for browsing all images from the local folder:
 ## Setup
 
 1. Install dependencies
+# Setup
+
+```bash
+rclone config create ticks box
+rclone copy ticks:tick-triage/ ./data/ --progress
+uv sync
+```
 2. Run `bun run dev`
 
 The app uses a local Express server to list and serve the images, while Vite handles the frontend.
